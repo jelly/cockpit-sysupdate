@@ -1,52 +1,138 @@
 #!/usr/bin/python3 -cimport os, sys; os.execv(os.path.dirname(sys.argv[1]) + "/common/pywrap", sys.argv)
 
-# Run this with --help to see available options for tracing and debugging
-# See https://github.com/cockpit-project/cockpit/blob/main/test/common/testlib.py
-# "class Browser" and "class MachineCase" for the available API.
-
 import testlib
 
 
-# Nondestructive tests all run in the same running VM. This allows them to run in Packit, Fedora, and
-# RHEL dist-git gating. They must not permanently change any file or configuration on the system in a
-# way that influences other tests.
 @testlib.nondestructive
 class TestApplication(testlib.MachineCase):
-    def testBasic(self):
+    def setUp(self) -> None:
+        super().setUp()
+        m = self.machine
+
+        # fake update "server", fake installed system, and the host transfer between them
+        # manifest.json only shows the page if the varlink socket and /usr/lib/sysupdate.d exist
+
+        # SetFeatureEnabled writes drop-ins to /etc/sysupdate.d
+        for d in ["/usr/lib/sysupdate.d", "/etc/sysupdate.d", "/var/tmp/fake-source", "/var/tmp/fake-os"]:
+            self.restore_dir(d)
+            m.execute(f"mkdir -p {d}")
+
+        m.write("/var/tmp/fake-source/fakeos-1.0.img", "v1")
+        m.write("/var/tmp/fake-os/fakeos-1.0.img", "v1")
+        m.write("/usr/lib/sysupdate.d/50-fakeos.transfer", """[Transfer]
+[Source]
+Type=regular-file
+Path=/var/tmp/fake-source
+MatchPattern=fakeos-@v.img
+
+[Target]
+Type=regular-file
+Path=/var/tmp/fake-os
+MatchPattern=fakeos-@v.img
+InstancesMax=3
+""")
+
+    def testUpToDate(self) -> None:
+        b = self.browser
+
+        self.login_and_go("/updates")
+        b.wait_in_text("#sysupdate-status", "System is up to date")
+
+    def testUpdateAvailable(self) -> None:
         b = self.browser
         m = self.machine
 
-        self.login_and_go("/starter-kit")
-        # verify expected heading
-        b.wait_text(".pf-v6-c-card__title", "Starter Kit")
+        m.write("/var/tmp/fake-source/fakeos-2.0.img", "v2")
 
-        # verify expected host name
-        hostname = m.execute("cat /etc/hostname").strip()
-        b.wait_in_text(".pf-v6-c-alert__title", "Running on " + hostname)
+        self.login_and_go("/updates")
+        b.wait_in_text("#sysupdate-status", "Update 2.0 available")
+        b.wait_not_present("#sysupdate-reboot")
 
-        # change current hostname
-        self.write_file("/etc/hostname", "new-" + hostname)
-        # verify new hostname name
-        b.wait_in_text(".pf-v6-c-alert__title", "Running on new-" + hostname)
+        self.restore_file("/usr/lib/os-release")
+        m.execute("echo IMAGE_VERSION=1.0 >> /usr/lib/os-release")
+        m.write("/var/tmp/fake-os/fakeos-2.0.img", "v2")
 
-        # change language to German
-        b.switch_to_top()
-        # the menu and dialog changed several times
-        b.click("#toggle-menu")
-        b.click("button.display-language-menu")
-        b.wait_popup('display-language-modal')
-        b.click("#display-language-modal [data-value='de-de'] button")
-        b.click("#display-language-modal button.pf-m-primary")
-        b.wait_visible("#content")
-        # menu label (from manifest) should be translated
-        b.wait_text("#host-apps a[href='/starter-kit']", "Bausatz")
-        # window title should be translated; this is not considered as "visible"
-        self.assertIn("Bausatz", b.call_js_func("ph_text", "head title"))
+        b.reload()
+        b.enter_page("/updates")
+        b.wait_in_text("#sysupdate-status", "Reboot required to activate version 2.0")
 
-        b.go("/starter-kit")
-        b.enter_page("/starter-kit")
-        # page label (from js) should be translated
-        b.wait_in_text(".pf-v6-c-alert__title", "Läuft auf")
+        b.click("#sysupdate-reboot")
+        b.wait_in_text("#shutdown-dialog .pf-v6-c-modal-box__title", "Reboot")
+        b.click("#shutdown-dialog button:contains('Cancel')")
+        b.wait_not_present("#shutdown-dialog")
+
+    def testFeatures(self) -> None:
+        b = self.browser
+        m = self.machine
+
+        m.write("/usr/lib/sysupdate.d/devel.feature", """[Feature]
+Description=Developer Tools
+""")
+        m.write("/usr/lib/sysupdate.d/60-devel.transfer", """[Transfer]
+Features=devel
+
+[Source]
+Type=regular-file
+Path=/var/tmp/fake-source
+MatchPattern=devel-@v.img
+
+[Target]
+Type=regular-file
+Path=/var/tmp/fake-os
+MatchPattern=devel-@v.img
+""")
+        m.write("/var/tmp/fake-source/devel-1.0.img", "d1")
+
+        self.login_and_go("/updates")
+        row = "#features tr[data-feature='devel']"
+        checkbox = f"{row} td.pf-v6-c-table__check input"
+        state = f"{row} td[data-label='State']"
+
+        b.wait_in_text(f"{row} td[data-label='Description']", "Developer Tools")
+        b.wait_in_text("#features-hint", "Changes take effect with the next system update")
+        b.wait_text(state, "Disabled")
+        b.wait_visible("#features-apply:disabled")
+
+        # enable
+        b.set_checked(checkbox, val=True)
+        b.click("#features-apply")
+        b.wait_text(state, "Enabled")
+        b.wait_in_text("#sysupdate-status", "Some enabled features are not installed yet")
+
+        # disable again
+        b.set_checked(checkbox, val=False)
+        b.click("#features-apply")
+        b.wait_text(state, "Disabled")
+        b.wait_not_in_text("#sysupdate-status", "not installed yet")
+
+        # applying fails if sysupdated can't be started
+        m.execute("systemctl stop systemd-sysupdated.service; systemctl mask --runtime systemd-sysupdated.service")
+        self.addCleanup(m.execute, "systemctl unmask --runtime systemd-sysupdated.service")
+        b.set_checked(checkbox, val=True)
+        b.click("#features-apply")
+        b.wait_in_text("#features .pf-v6-c-alert", "Failed to apply feature changes")
+        b.wait_text(state, "Disabled")
+
+    def testNoAdmin(self) -> None:
+        b = self.browser
+
+        self.login_and_go("/updates", superuser=False)
+        b.wait_in_text(".pf-v6-c-empty-state", "Administrative access required")
+        b.wait_not_present("#features")
+
+        b.become_superuser()
+        b.wait_in_text("#sysupdate-status", "System is up to date")
+        b.wait_visible("#features")
+
+    def testNotConfigured(self) -> None:
+        b = self.browser
+
+        self.machine.execute("rm /usr/lib/sysupdate.d/50-fakeos.transfer")
+
+        self.login_and_go("/updates")
+        b.wait_in_text(".pf-v6-c-empty-state", "System updates are not configured")
+        b.wait_not_present("#sysupdate-status")
+        b.wait_not_present("#features")
 
 
 if __name__ == '__main__':
